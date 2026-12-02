@@ -26,6 +26,7 @@ import numpy as np
 import zmq
 
 from scipy.signal import lfilter_zi, firwin, lfilter
+from grs_demodulator.dc_tracker import GateDcTracker, HoldDcTracker
 from grs_demodulator.gmsk import GMSK
 from grs_demodulator.timing_sync.gardner import Gardner
 from grs_demodulator.timing_sync.mm import MM
@@ -78,15 +79,34 @@ class GRSDemodulator:
     DEMOD_IDLE_FLUSH_MS = 300
 
     # Rastreador do desvio de frequência residual (erro de sintonia, Doppler
-    # que a sintonia não corrigiu). Constante de tempo longa, porque ele só
-    # aprende com amostras de sinal (ver DC_GATE) e segura o valor no silêncio.
+    # que a sintonia não corrigiu): dc_tracker.py. `hold` aprende só durante
+    # as rajadas e segura o desvio no silêncio; `gate` é o de antes, que o
+    # esquecia a cada silêncio, e fica para comparar e voltar sem rebuild.
+    DEMOD_DEFAULT_DC_TRACKER = "hold"
+    DC_TRACKER_CHOICES = ("hold", "gate")
+
+    # Constante de tempo da média do desvio (GRS_DEMOD_DC_TAU_S muda as duas).
+    # No `hold` ela é contada em tempo de SINAL (o silêncio não a gasta), e
+    # decide o compromisso entre ruído na estimativa e quanto custa um degrau
+    # de desvio. Padrão: 0,2 s, limitado a `DEMOD_MAX_DC_TAU_SYMBOLS` (0,2 s a
+    # 1200 baud, 0,15 s a 4800). Medido na bancada_demod: a 1200 baud, 0,3 s
+    # já fazia um degrau de 600 Hz custar duas rajadas, e 0,15 s perdia mais
+    # que 0,2 com SNR baixo; a 4800, com 0,2 s um degrau de 800 Hz custava
+    # duas rajadas, com 0,15 e 0,1 só a primeira, e com 0,05 o ruído na
+    # estimativa já perdia rajadas soltas. O `gate` fica com os 0,2 s de antes.
     DEMOD_DEFAULT_DC_TAU_S = 0.2
+    DEMOD_MAX_DC_TAU_SYMBOLS = 720
+
+    # Prazo da memória do `hold`: sem sinal por mais que isto, o desvio
+    # aprendido é descartado, e a próxima rajada começa do zero. Uma passagem
+    # nova, ou outro satélite na mesma cadeia, não pode herdar o desvio da
+    # anterior. As rajadas de uma passagem chegam a segundos uma da outra.
+    DEMOD_DEFAULT_DC_HOLD_S = 60.0
 
     # Uma amostra só entra no rastreador se o discriminador der menos que
-    # isto, em unidades de desvio nominal (±1 = ±baud/4). Ruído puro dá valores
-    # espalhados por ±100 (fase aleatória vezes o ganho); sinal dá ±1 mais o
-    # desvio. Sem este portão, cada silêncio entre rajadas puxava a estimativa
-    # de volta para zero, e a rajada seguinte chegava sem correção nenhuma.
+    # isto, em unidades de desvio nominal (±1 = ±baud/4). No `gate` é o único
+    # critério, e o ruído filtrado passa nele ~75% das vezes; no `hold` só
+    # tira os estalos de FM das amostras de sinal.
     DC_GATE = 3.0
 
     # Sincronismo de símbolo. `gardner` é o padrão desde que se mediu o M&M
@@ -142,9 +162,25 @@ class GRSDemodulator:
                 + " samples per symbol at " + str(self._baudrate) + " baud; need at least 2"
             )
 
-        self._dc_tau_s = float(source.get("GRS_DEMOD_DC_TAU_S", self.DEMOD_DEFAULT_DC_TAU_S))
+        self._dc_tracker_name = (
+            source.get("GRS_DEMOD_DC_TRACKER", self.DEMOD_DEFAULT_DC_TRACKER).strip().lower()
+        )
+        if self._dc_tracker_name not in self.DC_TRACKER_CHOICES:
+            raise ValueError(
+                "GRS_DEMOD_DC_TRACKER must be one of " + ", ".join(self.DC_TRACKER_CHOICES)
+                + ", got " + repr(self._dc_tracker_name)
+            )
+
+        default_tau_s = self.DEMOD_DEFAULT_DC_TAU_S
+        if self._dc_tracker_name == "hold":
+            default_tau_s = min(default_tau_s, self.DEMOD_MAX_DC_TAU_SYMBOLS / self._baudrate)
+        self._dc_tau_s = float(source.get("GRS_DEMOD_DC_TAU_S", default_tau_s))
         if self._dc_tau_s <= 0:
             raise ValueError("GRS_DEMOD_DC_TAU_S must be positive, got " + str(self._dc_tau_s))
+
+        self._dc_hold_s = float(source.get("GRS_DEMOD_DC_HOLD_S", self.DEMOD_DEFAULT_DC_HOLD_S))
+        if self._dc_hold_s <= 0:
+            raise ValueError("GRS_DEMOD_DC_HOLD_S must be positive, got " + str(self._dc_hold_s))
 
         self._timing_name = source.get("GRS_DEMOD_TIMING", self.DEMOD_DEFAULT_TIMING).strip().lower()
         if self._timing_name not in self.TIMING_CHOICES:
@@ -208,7 +244,10 @@ class GRSDemodulator:
         )
         print(
             "grs-demodulator: window " + str(self._window_symbols) + " symbols ("
-            + str(self.window_bytes) + " bytes), timing " + self._timing_name,
+            + str(self.window_bytes) + " bytes), timing " + self._timing_name
+            + ", dc tracker " + self._dc_tracker_name + " (tau " + str(self._dc_tau_s) + " s"
+            + (", hold " + str(self._dc_hold_s) + " s" if self._dc_tracker_name == "hold" else "")
+            + ")",
             flush=True,
         )
 
@@ -331,16 +370,10 @@ class GRSDemodulator:
         # Desvio de frequência (erro de sintonia, Doppler residual) vira nível
         # DC aqui. Antes se subtraía a MÉDIA DA JANELA: num sinal em rajadas a
         # média mistura rajada e silêncio, fica longe do desvio real, e dá um
-        # degrau a cada fronteira. Aqui é uma média exponencial PONDERADA pelo
-        # portão: soma(peso·x) / soma(peso), as duas contínuas entre janelas.
-        # Mede-se tolerância de ~500 Hz; acima de ~1 kHz, quem tem de corrigir
-        # é a sintonia (Station Manager -> sintetizador), não o demodulador.
-        gate = (np.abs(frequency) < self.DC_GATE).astype(np.float64)
-        weighted, self._dc_num_zi = lfilter(
-            self._dc_b, self._dc_a, frequency * gate, zi=self._dc_num_zi
-        )
-        weight, self._dc_den_zi = lfilter(self._dc_b, self._dc_a, gate, zi=self._dc_den_zi)
-        frequency = frequency - weighted / np.maximum(weight, 1e-9)
+        # degrau a cada fronteira. Hoje é uma média ponderada contínua entre
+        # janelas (dc_tracker.py). Acima de ~1 kHz, quem tem de corrigir é a
+        # sintonia (Station Manager -> sintetizador), não o demodulador.
+        frequency = self._dc.correct(frequency, filtered_samples)
 
         # Filtro casado com estado, como o passa-baixa acima. A convolução
         # "same" de antes truncava as bordas de cada janela.
@@ -359,11 +392,12 @@ class GRSDemodulator:
         self._disc_gain = self._fs / (0.5 * np.pi * self._baudrate)
         self._last_sample = np.complex64(0)
 
-        alpha = 1.0 - np.exp(-1.0 / (self._dc_tau_s * self._fs))
-        self._dc_b = np.array([alpha])
-        self._dc_a = np.array([1.0, -(1.0 - alpha)])
-        self._dc_num_zi = np.zeros(1)
-        self._dc_den_zi = np.zeros(1)
+        if self._dc_tracker_name == "hold":
+            self._dc = HoldDcTracker(
+                self._fs, self._baudrate, self._dc_tau_s, self._dc_hold_s, self.DC_GATE
+            )
+        else:
+            self._dc = GateDcTracker(self._fs, self._dc_tau_s, self.DC_GATE)
 
         self._mf_taps = self._mod._gaussian_matched_filter(
             1 / self._baudrate, int(self._sps), 1

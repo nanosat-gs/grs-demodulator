@@ -35,7 +35,7 @@ The demodulation pipeline consists of a frequency discriminator, a Gaussian matc
 ### Demodulation Pipeline
 
 1. **Frequency Discriminator**: Extracts instantaneous frequency deviations from the phase derivative of the complex IQ samples.
-   - **Residual offset tracking** (`station` branch): a slow tracker removes the leftover frequency offset (tuning error, Doppler the tuning did not correct). It only learns from signal samples and holds its value during the silence between bursts.
+   - **Residual offset tracking** (`station` branch): a slow tracker removes the leftover frequency offset (tuning error, Doppler the tuning did not correct). In the `test/bancada-rf` branch it decides where the bursts are by the envelope of the IQ (constant for 2GFSK, Rayleigh for noise), learns only during them, and holds the offset through the silence between bursts (`grs_demodulator/dc_tracker.py`; see below).
 2. **Gaussian Matched Filter**: Applies a Gaussian filter matched to the BT product to reduce inter-symbol interference.
 3. **Normalization**: Centers and scales the filtered signal for reliable symbol decisions.
 4. **Timing Recovery**: Synchronizes the sampling instants to the symbol boundaries. Gardner in the `test/bancada-rf` branch (Mueller & Müller before; see below).
@@ -108,7 +108,9 @@ boundary.
 | `GRS_DEMOD_BAUD` | `4800` | Symbol rate (the ground station uses 1200 for the FS-2 VHF beacon and 4800 for UHF data) |
 | `GRS_DEMOD_BT` | `0.5` | Gaussian filter BT product |
 | `GRS_DEMOD_WINDOW_SYMBOLS` | `2400` | Symbols per processing window (latency vs. overhead; state is kept across windows) |
-| `GRS_DEMOD_DC_TAU_S` | `0.2` | Time constant of the residual offset tracker, in seconds |
+| `GRS_DEMOD_DC_TRACKER` | `hold` | Residual offset tracker: `hold`, or `gate` (the previous one, which forgot the offset at every silence; kept to compare and to roll back without a rebuild). Anything else aborts the boot |
+| `GRS_DEMOD_DC_TAU_S` | `hold`: 0.2 s capped at 720 symbols (0.2 at 1200 baud, 0.15 at 4800); `gate`: `0.2` | Time constant of the residual offset tracker, in seconds. For `hold` it counts signal time only |
+| `GRS_DEMOD_DC_HOLD_S` | `60` | `hold` only: after this long without signal, the learned offset is discarded and the next burst starts from scratch (a new pass, or another satellite on the same chain) |
 | `GRS_DEMOD_TIMING` | `gardner` | Symbol timing recovery: `gardner`, or `mm` (Mueller & Müller, the previous one; kept to compare and to roll back without a rebuild). Anything else aborts the boot |
 
 At least 2 samples per symbol are required. When the IQ stream stops for
@@ -147,11 +149,37 @@ Bench version (RF bench of the ground station), not merged into `station`.
   1200 baud, with the 4-byte preamble; same losses as the M&M at its best
   (bursts all on the same phase) down to the SNR where both fail.
   `test/test_gardner.py` fails with `GRS_DEMOD_TIMING=mm`.
-- Known limitation, unchanged: the residual offset tracker forgets most of
-  the offset during a 0.5 s silence (its gate lets ~75% of the filtered noise
-  through). With the 4-byte preamble, at 4800 baud, 300 Hz of residual still
-  loses nothing and 500 Hz loses ~90% (the M&M too) — not the ~500 Hz of
-  tolerance measured with long preambles.
+- **Residual offset tracker that holds the offset between bursts** (`hold`,
+  `grs_demodulator/dc_tracker.py`). The previous one (`gate`, still
+  selectable with `GRS_DEMOD_DC_TRACKER=gate`) weighted the discriminator
+  output by |f| < 3 nominal deviations, and ~75% of the filtered noise passed
+  that gate: each silence pulled the estimate back to zero, and every burst
+  started with ~10% of the offset corrected. With the FS-2's 4-byte preamble
+  there was no time to relearn before the syncword: ~50 Hz of tuning error
+  tolerated at 1200 baud, ~300 Hz at 4800. The new tracker:
+  - decides where the signal is by the **envelope**, not by level:
+    var(|y|^2)/mean(|y|^2)^2 over ~2 symbols is <= 0.035 for clean 2GFSK
+    and ~0.8 for noise (threshold 0.25), and must stay below it for 6
+    symbols in a row (noise never did for more than ~3 in 60 s). A
+    power-floor threshold would be fooled by `grs-sdr-sim`, which scales the
+    noise by the signal power in each 8192-sample block;
+  - averages only signal samples: numerator and denominator freeze during
+    silence, and the time constant counts signal time. From scratch, the
+    estimate is the mean since the start, i.e. the preamble's on the first
+    burst;
+  - forgets after `GRS_DEMOD_DC_HOLD_S` (60 s) without signal, so a new pass
+    or another satellite does not inherit the offset.
+
+  Measured with `grs-station/tools/bancada_demod.py` (4-byte preamble,
+  random burst phase, scrambled payload): all frames up to 600 Hz at 1200
+  baud and up to at least 1000 Hz at 4800, at 20 and 10 dB SNR; the same
+  with 30 s between bursts; a tuning step costs only the first burst after
+  it; at low SNR, equal or better than `gate` except with exactly zero
+  offset at 4800 baud and -6 dB (21 against 25 of 193 frames, where both
+  lose ~88%). Known limitation: it learns from the data too, so an
+  unscrambled payload biases it (`00 01 ... 3F` loses the first burst after
+  a fresh start); the FS-2 scrambles (NGHam, CCSDS sequence).
+  `test/test_dc_tracker.py` fails with `GRS_DEMOD_DC_TRACKER=gate`.
 
 
 ```

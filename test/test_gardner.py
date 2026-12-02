@@ -88,8 +88,14 @@ def test_fs2_preamble_is_enough_from_any_symbol_phase(baud):
     partida intacta, e a varredura passa por todas as distâncias entre essa
     fase e a dos símbolos. Os 64 bytes têm de sair inteiros, depois de um
     sync sem erro.
+
+    O payload é aleatório, e não `00 01 ... 3F`: o quadro do FS-2 é
+    embaralhado (NGHam, sequência CCSDS), com os bits equilibrados. O
+    `00 01 ... 3F` cru tem 37,5% de uns, e o rastreador de desvio `hold`
+    (test_dc_tracker.py), que parte do zero nesta rajada única, aprende esse
+    viés junto com o desvio e erra zeros isolados no meio do payload.
     """
-    payload = list(range(64))
+    payload = [int(b) for b in np.random.default_rng(64).integers(0, 256, 64)]
     expected = bits_of(SYNCWORD + payload)
     sps = 240000 // baud
     lost = []
